@@ -298,6 +298,16 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                         SSLHostConfig.adjustRelativePath(sslHostConfig.getCaCertificatePath()));
             }
 
+            // Set revocation for every certificate type (PEM and keystore). This
+            // must follow setVerify()/setCACertificate() since the native
+            // setCARevocation() applies the CRL check flags to the verification
+            // store those calls initialise.
+            SSLContext.setCARevocation(ctx,
+                    SSLHostConfig.adjustRelativePath(
+                            sslHostConfig.getCertificateRevocationListFile()),
+                    SSLHostConfig.adjustRelativePath(
+                            sslHostConfig.getCertificateRevocationListPath()));
+
             if (negotiableProtocols != null && negotiableProtocols.size() > 0) {
                 List<String> protocols = new ArrayList<>();
                 protocols.addAll(negotiableProtocols);
@@ -405,12 +415,6 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                 SSLContext.addChainCertificateRaw(ctx, chain[i].getEncoded());
             }
         }
-        // Set revocation
-        SSLContext.setCARevocation(ctx,
-                SSLHostConfig.adjustRelativePath(
-                        sslHostConfig.getCertificateRevocationListFile()),
-                SSLHostConfig.adjustRelativePath(
-                        sslHostConfig.getCertificateRevocationListPath()));
     }
 
 

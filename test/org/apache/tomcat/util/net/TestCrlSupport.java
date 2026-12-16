@@ -25,15 +25,19 @@ import java.util.List;
 import javax.net.ssl.SSLException;
 
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 import org.junit.runners.Parameterized.Parameter;
 import org.junit.runners.Parameterized.Parameters;
 
+import org.apache.catalina.core.AprLifecycleListener;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.startup.TomcatBaseTest;
+import org.apache.tomcat.jni.Library;
 import org.apache.tomcat.util.buf.ByteChunk;
+import org.apache.tomcat.util.net.openssl.OpenSSLImplementation;
 
 @RunWith(Parameterized.class)
 public class TestCrlSupport extends TomcatBaseTest {
@@ -82,6 +86,18 @@ public class TestCrlSupport extends TomcatBaseTest {
         super.setUp();
         Tomcat tomcat = getTomcatInstance();
         TesterSupport.configureSSLImplementation(tomcat, sslImplementationName, useOpenSSL);
+        if (OpenSSLImplementation.class.getName().equals(sslImplementationName)) {
+            /*
+             * tomcat-native before 1.2.22 frees the SSL_CTX's own certificate
+             * store (stored as the CRL store by setCARevocation) in
+             * ssl_context_cleanup and then frees it again via SSL_CTX_free,
+             * crashing the JVM when the context is destroyed. Any OpenSSL
+             * context with a CRL configured is affected, so these cases can
+             * only run with tomcat-native 1.2.22 or later.
+             */
+            Assume.assumeTrue("tomcat-native 1.2.22+ required for CRL support",
+                    AprLifecycleListener.isAprAvailable() && isTcnativeCrlSafe());
+        }
         TesterSupport.configureClientCertContext(tomcat, useOpenSSLTrust, TesterSupport.CLIENT_JKS, TesterSupport.CLIENT_CRL_JKS);
         if (tomcat.getConnector().getProtocolHandlerClassName().contains("Apr")) {
             /*
@@ -101,6 +117,20 @@ public class TestCrlSupport extends TomcatBaseTest {
             tomcat.getConnector().findSslHostConfigs()[0].setCertificateRevocationListFile(
                     new File(TesterSupport.EMPTY_CRL).getAbsolutePath());
         }
+    }
+
+
+    private static boolean isTcnativeCrlSafe() {
+        int major = Library.TCN_MAJOR_VERSION;
+        int minor = Library.TCN_MINOR_VERSION;
+        int patch = Library.TCN_PATCH_VERSION;
+        if (major != 1) {
+            return major > 1;
+        }
+        if (minor != 2) {
+            return minor > 2;
+        }
+        return patch >= 22;
     }
 
 
