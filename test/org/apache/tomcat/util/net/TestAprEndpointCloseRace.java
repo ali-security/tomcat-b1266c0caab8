@@ -16,7 +16,6 @@
  */
 package org.apache.tomcat.util.net;
 
-import java.lang.reflect.Field;
 import java.util.Collections;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
@@ -55,11 +54,9 @@ public class TestAprEndpointCloseRace {
         AprEndpoint.AprSocketWrapper wrapper =
                 new AprEndpoint.AprSocketWrapper(Long.valueOf(1), endpoint);
         // Marking the wrapper closed makes every populate*() bail at the
-        // closed check and makes close() a no-op after releasing the socket,
-        // so JNI is never reached.
-        Field closed = AprEndpoint.AprSocketWrapper.class.getDeclaredField("closed");
-        closed.setAccessible(true);
-        closed.setBoolean(wrapper, true);
+        // closed check and makes close() a no-op once it holds the socket
+        // lock, so JNI is never reached.
+        wrapper.closed.set(true);
         return wrapper;
     }
 

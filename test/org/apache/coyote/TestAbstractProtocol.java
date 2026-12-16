@@ -518,6 +518,66 @@ public class TestAbstractProtocol {
 
 
     /**
+     * When a connection is closed, its NIO/NIO2 channel is returned to a cache
+     * and may be re-used for a new connection while the closed connection is
+     * still being cleaned up (e.g. a WebSocket message being sent concurrently
+     * with the WebSocket connection closing). The processor of the new
+     * connection must not be handed to (or released by) the old connection
+     * just because both connections use the same channel, else data could be
+     * returned to the wrong user (CVE-2022-25762).
+     */
+    @Test
+    public void testConnectionReusingChannelDoesNotShareProcessor() throws Exception {
+        TesterProtocol protocol = new TesterProtocol(false);
+        AbstractProtocol.ConnectionHandler<NioChannel> handler =
+                new AbstractProtocol.ConnectionHandler<>(protocol);
+
+        TesterRecyclableProcessor oldProcessor = new TesterRecyclableProcessor(SocketState.LONG);
+        TesterRecyclableProcessor newProcessor = new TesterRecyclableProcessor(SocketState.LONG);
+        Deque<Processor> processors = new ArrayDeque<>();
+        processors.add(oldProcessor);
+        processors.add(newProcessor);
+        protocol.setProcessorFactory(processors::remove);
+
+        // The same (cached) channel is used by the old and the new connection
+        NioChannel channel = new TesterNioChannel();
+        TesterSocketWrapper oldWrapper = new TesterSocketWrapper(protocol.getTesterEndpoint(), channel);
+        TesterSocketWrapper newWrapper = new TesterSocketWrapper(protocol.getTesterEndpoint(), channel);
+
+        Assert.assertEquals(SocketState.LONG, handler.process(oldWrapper, SocketEvent.OPEN_READ));
+
+        // The channel is re-used for a new connection before the old
+        // connection has been released. The new connection must be given its
+        // own processor rather than the one of the old connection.
+        Assert.assertEquals(SocketState.LONG, handler.process(newWrapper, SocketEvent.OPEN_READ));
+        Assert.assertEquals("The old connection's processor was used for the new connection",
+                1, oldProcessor.getProcessCount());
+        Assert.assertSame(oldWrapper, oldProcessor.getLastWrapper());
+        Assert.assertEquals(1, newProcessor.getProcessCount());
+        Assert.assertSame(newWrapper, newProcessor.getLastWrapper());
+
+        // The old connection is closed and released late
+        oldWrapper.close();
+        handler.release(oldWrapper);
+        Assert.assertEquals(1, oldProcessor.getRecycleCount());
+        Assert.assertEquals("The processor of the connection re-using the channel was recycled",
+                0, newProcessor.getRecycleCount());
+
+        // The next event for the new connection is processed by its own
+        // processor (no new processor is created: the factory is empty)
+        Assert.assertEquals(SocketState.LONG, handler.process(newWrapper, SocketEvent.OPEN_READ));
+        Assert.assertEquals(2, newProcessor.getProcessCount());
+        Assert.assertSame(newWrapper, newProcessor.getLastWrapper());
+        Assert.assertEquals(1, oldProcessor.getProcessCount());
+        Assert.assertEquals(0, newProcessor.getRecycleCount());
+
+        // Only the open connection is reported as open
+        Assert.assertTrue(isAssociated(handler, newWrapper));
+        Assert.assertEquals(1, handler.getOpenSockets().size());
+    }
+
+
+    /**
      * An HTTP/1.1 processor that reports what it sees of the connection while
      * it is processing and counts how often it is recycled.
      */
@@ -1050,10 +1110,12 @@ public class TestAbstractProtocol {
      */
     private static class TesterSocketWrapper extends SocketWrapperBase<NioChannel> {
 
-        private volatile boolean closed = false;
-
         TesterSocketWrapper(NioEndpoint endpoint) {
-            super(new TesterNioChannel(), endpoint);
+            this(endpoint, new TesterNioChannel());
+        }
+
+        TesterSocketWrapper(NioEndpoint endpoint, NioChannel channel) {
+            super(channel, endpoint);
             socketBufferHandler = new SocketBufferHandler(1024, 1024, false);
         }
 
@@ -1109,12 +1171,14 @@ public class TestAbstractProtocol {
 
         @Override
         public void close() {
-            closed = true;
+            if (closed.compareAndSet(false, true)) {
+                doClose();
+            }
         }
 
         @Override
-        public boolean isClosed() {
-            return closed;
+        protected void doClose() {
+            // NO-OP
         }
 
         @Override

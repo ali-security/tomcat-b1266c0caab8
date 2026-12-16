@@ -22,6 +22,7 @@ import java.nio.channels.CompletionHandler;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock.WriteLock;
@@ -36,8 +37,13 @@ public abstract class SocketWrapperBase<E> {
 
     protected static final StringManager sm = StringManager.getManager(SocketWrapperBase.class);
 
-    private final E socket;
+    // Volatile because the socket is replaced with a closed placeholder on
+    // close (see reset()) and other threads must stop using the original
+    // socket - which may be re-used for a new connection - from that point.
+    private volatile E socket;
     private final AbstractEndpoint<E,?> endpoint;
+
+    protected final AtomicBoolean closed = new AtomicBoolean(false);
 
     // Volatile because I/O and setting the timeout values occurs on a different
     // thread to the thread checking the timeout.
@@ -106,6 +112,10 @@ public abstract class SocketWrapperBase<E> {
 
     public E getSocket() {
         return socket;
+    }
+
+    protected void reset(E closedSocket) {
+        socket = closedSocket;
     }
 
     protected AbstractEndpoint<E,?> getEndpoint() {
@@ -377,8 +387,32 @@ public abstract class SocketWrapperBase<E> {
     }
 
 
-    public abstract void close() throws IOException;
-    public abstract boolean isClosed();
+    /**
+     * Close the socket wrapper. The actual close is performed by
+     * {@link #doClose()} which is called at most once per wrapper, however
+     * many times and from however many threads this method is called.
+     *
+     * @throws IOException Not thrown by this implementation. Retained so the
+     *         signature remains compatible with existing callers.
+     */
+    public void close() throws IOException {
+        if (closed.compareAndSet(false, true)) {
+            doClose();
+        }
+    }
+
+    /**
+     * Perform the actual close. The closed atomic boolean guarantees this will
+     * be called only once per wrapper.
+     */
+    protected abstract void doClose();
+
+    /**
+     * @return true if the wrapper has been closed
+     */
+    public boolean isClosed() {
+        return closed.get();
+    }
 
 
     /**

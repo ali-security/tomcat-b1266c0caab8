@@ -16,6 +16,9 @@
  */
 package org.apache.coyote.http2;
 
+import java.io.IOException;
+import java.net.SocketTimeoutException;
+
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -69,6 +72,47 @@ public class TestHttp2Timeouts extends Http2TestBase {
 
         parser.readFrame(false);
         Assert.assertEquals("3-RST-[11]\n", output.getTrace());
+    }
+
+
+    /*
+     * Large response with a stream flow control window that is large enough
+     * for the whole response but a connection flow control window that is not.
+     * The client never increases the connection window so the write has to
+     * time out, closing the connection, rather than blocking the container
+     * thread indefinitely while it waits for a connection window allocation
+     * that is never going to happen.
+     */
+    @Test
+    public void testClientWithEmptyConnectionWindowLargeResponse() throws Exception {
+        // Stream window larger than the response. The connection window is
+        // left at the default which is smaller than the response.
+        sendSettings(0, false, new SettingValue(Setting.INITIAL_WINDOW_SIZE.getId(), 1024 * 1024));
+        sendLargeGetRequest(3);
+
+        output.clearTrace();
+
+        long start = System.nanoTime();
+        IOException ioe = null;
+        try {
+            while (true) {
+                parser.readFrame(true);
+            }
+        } catch (IOException e) {
+            ioe = e;
+        }
+        long durationMillis = (System.nanoTime() - start) / 1000000;
+
+        // The client socket uses a 30s read timeout. If the server blocks
+        // waiting for a connection window allocation the client read times out
+        // rather than seeing the connection closed by the server.
+        Assert.assertFalse("Server did not close the connection after " + durationMillis + "ms",
+                ioe instanceof SocketTimeoutException);
+        Assert.assertTrue("Connection closed after " + durationMillis + "ms", durationMillis < 20000);
+        // Only part of the response could have been written
+        Assert.assertTrue(output.getBytesRead() > 0);
+        Assert.assertTrue(output.getBytesRead() < 128 * 1024 * 2);
+        Assert.assertFalse(output.getTrace(), output.getTrace().contains("3-EndOfStream"));
     }
 
 

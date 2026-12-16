@@ -19,6 +19,7 @@ package org.apache.coyote;
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -712,7 +713,12 @@ public abstract class AbstractProtocol<S> implements ProtocolHandler,
         private final AbstractProtocol<S> proto;
         private final RequestGroupInfo global = new RequestGroupInfo();
         private final AtomicLong registerCount = new AtomicLong(0);
-        private final Map<S,Processor> connections = new ConcurrentHashMap<>();
+        /*
+         * Keyed by socket wrapper rather than by socket. Socket wrappers are
+         * never re-used whereas the underlying socket (NIO/NIO2 channel) may be
+         * returned to a cache on close and then re-used for a new connection.
+         */
+        private final Map<SocketWrapperBase<S>,Processor> connections = new ConcurrentHashMap<>();
         private final RecycledProcessors recycledProcessors = new RecycledProcessors(this);
 
         public ConnectionHandler(AbstractProtocol<S> proto) {
@@ -755,7 +761,7 @@ public abstract class AbstractProtocol<S> implements ProtocolHandler,
             // no other thread can release it while we're using it. Whatever processor is
             // held by this variable will be associated with the connection before this
             // method returns.
-            Processor processor = connections.remove(socket);
+            Processor processor = connections.remove(wrapper);
             if (getLog().isDebugEnabled()) {
                 getLog().debug(sm.getString("abstractConnectionHandler.connectionsGet",
                         processor, socket));
@@ -863,7 +869,7 @@ public abstract class AbstractProtocol<S> implements ProtocolHandler,
                                         wrapper, getProtocol().getAdapter());
                                 // Associate with the processor with the connection, as
                                 // for any other upgrade (see below)
-                                connections.put(socket, processor);
+                                connections.put(wrapper, processor);
                             } else {
                                 if (getLog().isDebugEnabled()) {
                                     getLog().debug(sm.getString(
@@ -891,7 +897,7 @@ public abstract class AbstractProtocol<S> implements ProtocolHandler,
                             // release(SocketWrapperBase) have to be able to reach the
                             // processor while it runs. Upgrade processors are never
                             // returned to the pool of recycled processors.
-                            connections.put(socket, processor);
+                            connections.put(wrapper, processor);
                             // Initialise the upgrade handler (which may trigger
                             // some IO using the new protocol which is why the lines
                             // above are necessary)
@@ -914,7 +920,7 @@ public abstract class AbstractProtocol<S> implements ProtocolHandler,
 
                 // Take back ownership of any upgrade processor associated with
                 // the connection above. It is handed back below if required.
-                connections.remove(socket, processor);
+                connections.remove(wrapper, processor);
 
                 if (state == SocketState.LONG) {
                     // In the middle of processing a request/response. Keep the
@@ -1010,7 +1016,7 @@ public abstract class AbstractProtocol<S> implements ProtocolHandler,
 
             // Make sure socket/processor is removed from the list of current
             // connections
-            connections.remove(socket, processor);
+            connections.remove(wrapper, processor);
             release(processor);
             return SocketState.CLOSED;
         }
@@ -1027,9 +1033,8 @@ public abstract class AbstractProtocol<S> implements ProtocolHandler,
          * connection.
          */
         private void associate(SocketWrapperBase<S> wrapper, Processor processor) {
-            S socket = wrapper.getSocket();
-            connections.put(socket, processor);
-            if (wrapper.isClosed() && connections.remove(socket, processor)) {
+            connections.put(wrapper, processor);
+            if (wrapper.isClosed() && connections.remove(wrapper, processor)) {
                 release(processor);
             }
         }
@@ -1049,7 +1054,15 @@ public abstract class AbstractProtocol<S> implements ProtocolHandler,
 
         @Override
         public Set<S> getOpenSockets() {
-            return connections.keySet();
+            Set<S> result = new HashSet<>();
+            for (SocketWrapperBase<S> wrapper : connections.keySet()) {
+                S socket = wrapper.getSocket();
+                // A closed wrapper no longer references the socket it used
+                if (!wrapper.isClosed()) {
+                    result.add(socket);
+                }
+            }
+            return result;
         }
 
 
@@ -1084,8 +1097,7 @@ public abstract class AbstractProtocol<S> implements ProtocolHandler,
          */
         @Override
         public void release(SocketWrapperBase<S> socketWrapper) {
-            S socket = socketWrapper.getSocket();
-            Processor processor = connections.remove(socket);
+            Processor processor = connections.remove(socketWrapper);
             release(processor);
         }
 
