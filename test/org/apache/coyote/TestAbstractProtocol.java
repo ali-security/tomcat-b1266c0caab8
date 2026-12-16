@@ -89,6 +89,50 @@ public class TestAbstractProtocol {
 
 
     /**
+     * Direct HTTP/2 connection ({@code upgradeToken == null}): the leftover
+     * input must be copied out of the HTTP/1.1 processor before that processor
+     * is released into the shared pool.
+     */
+    @Test
+    public void testLeftoverInputNotMixedUpOnDirectHttp2Upgrade() throws Exception {
+        doTestLeftoverInputNotMixedUp(false);
+    }
+
+
+    /**
+     * Direct HTTP/2 connection ({@code upgradeToken == null}) when h2c is not
+     * configured (CVE-2020-13934): the HTTP/1.1 processor must not be left
+     * associated with the closed connection - it has to be released so that it
+     * can be re-used.
+     */
+    @Test
+    public void testHttp11ProcessorReleasedWhenDirectHttp2Unavailable() throws Exception {
+        TesterProtocol protocol = new TesterProtocol(false, false);
+        AbstractProtocol.ConnectionHandler<NioChannel> handler =
+                new AbstractProtocol.ConnectionHandler<>(protocol);
+
+        TesterSocketWrapper wrapper = new TesterSocketWrapper(protocol.getTesterEndpoint());
+        TesterSocketWrapper otherWrapper = new TesterSocketWrapper(protocol.getTesterEndpoint());
+
+        TesterHttp11Processor http11Processor = new TesterHttp11Processor(false);
+        protocol.setHttp11Processor(http11Processor);
+
+        SocketState state = handler.process(wrapper, SocketEvent.OPEN_READ);
+
+        Assert.assertEquals(SocketState.CLOSED, state);
+        Assert.assertTrue("The closed connection should no longer be associated" +
+                " with the HTTP/1.1 processor", handler.getOpenSockets().isEmpty());
+
+        // The next connection must be served by the released HTTP/1.1 processor
+        // taken from the shared pool rather than by a new processor.
+        handler.process(otherWrapper, SocketEvent.OPEN_READ);
+        Assert.assertSame("The HTTP/1.1 processor was not released when the h2c" +
+                " direct connection failed (CVE-2020-13934)",
+                otherWrapper, http11Processor.getLastWrapper());
+    }
+
+
+    /**
      * HTTP upgrade token present ({@code upgradeToken != null}, e.g. an
      * {@code Upgrade: h2c} request or a Servlet API upgrade): the leftover input
      * must be copied out of the HTTP/1.1 processor before that processor is
@@ -381,6 +425,7 @@ public class TestAbstractProtocol {
         private static final Log log = LogFactory.getLog(TesterProtocol.class);
 
         private final boolean useUpgradeToken;
+        private final boolean h2cAvailable;
         private final NioEndpoint testerEndpoint;
         private Processor http11Processor;
         private AbstractProtocol.ConnectionHandler<NioChannel> handler;
@@ -388,12 +433,18 @@ public class TestAbstractProtocol {
         private boolean concurrentConnectionServed = false;
 
         TesterProtocol(boolean useUpgradeToken) {
-            this(useUpgradeToken, new NioEndpoint());
+            this(useUpgradeToken, true);
         }
 
-        private TesterProtocol(boolean useUpgradeToken, NioEndpoint endpoint) {
+        TesterProtocol(boolean useUpgradeToken, boolean h2cAvailable) {
+            this(useUpgradeToken, h2cAvailable, new NioEndpoint());
+        }
+
+        private TesterProtocol(boolean useUpgradeToken, boolean h2cAvailable,
+                NioEndpoint endpoint) {
             super(endpoint);
             this.useUpgradeToken = useUpgradeToken;
+            this.h2cAvailable = h2cAvailable;
             this.testerEndpoint = endpoint;
         }
 
@@ -432,7 +483,7 @@ public class TestAbstractProtocol {
 
         @Override
         protected UpgradeProtocol getUpgradeProtocol(String name) {
-            if (useUpgradeToken || !"h2c".equals(name)) {
+            if (useUpgradeToken || !h2cAvailable || !"h2c".equals(name)) {
                 return null;
             }
             return new TesterUpgradeProtocol();
