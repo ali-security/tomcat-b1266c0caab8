@@ -150,6 +150,9 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
         this.adapter = adapter;
         this.connectionId = Integer.toString(connectionIdGenerator.getAndIncrement());
 
+        // Initialise the overhead budget relative to the configured overhead count factor
+        overheadCount.set(-10L * protocol.getOverheadCountFactor());
+
         remoteSettings = new ConnectionSettingsRemote(connectionId);
         localSettings = new ConnectionSettingsLocal(connectionId);
 
@@ -340,13 +343,13 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
                             } else {
                                 stream.close(se);
                             }
+                        } finally {
+                            if (isOverheadLimitExceeded()) {
+                                throw new ConnectionException(
+                                        sm.getString("upgradeHandler.tooMuchOverhead", connectionId),
+                                        Http2Error.ENHANCE_YOUR_CALM);
+                            }
                         }
-                    }
-
-                    if (overheadCount.get() > 0) {
-                        throw new ConnectionException(
-                                sm.getString("upgradeHandler.tooMuchOverhead", connectionId),
-                                Http2Error.ENHANCE_YOUR_CALM);
                     }
 
                     if (activeRemoteStreamCount.get() == 0) {
@@ -1235,12 +1238,38 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
 
 
     private void reduceOverheadCount() {
-        overheadCount.decrementAndGet();
+        // A non-overhead frame reduces the overhead count by
+        // Http2Protocol.DEFAULT_OVERHEAD_REDUCTION_FACTOR. A simple browser
+        // request is likely to have one non-overhead frame (HEADERS) and one
+        // overhead frame (PRIORITY). With the default settings the overhead
+        // count will reduce by 10 for each simple request.
+        // Requests and responses with bodies will create additional
+        // non-overhead frames, further reducing the overhead count.
+        overheadCount.addAndGet(Http2Protocol.DEFAULT_OVERHEAD_REDUCTION_FACTOR);
     }
 
 
     private void increaseOverheadCount() {
+        // An overhead frame increases the overhead count by
+        // overheadCountFactor. By default, this means an overhead frame
+        // increases the overhead count by 10.
         overheadCount.addAndGet(getProtocol().getOverheadCountFactor());
+    }
+
+
+    /**
+     * Increase the overhead count by the given amount. Used for reset frames
+     * which increase the overhead count by overheadResetFactor.
+     *
+     * @param increment The amount by which to increase the overhead count
+     */
+    private void increaseOverheadCount(int increment) {
+        overheadCount.addAndGet(increment);
+    }
+
+
+    boolean isOverheadLimitExceeded() {
+        return overheadCount.get() > 0;
     }
 
 
@@ -1440,6 +1469,7 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
 
     @Override
     public void reset(int streamId, long errorCode) throws Http2Exception  {
+        increaseOverheadCount(getProtocol().getOverheadResetFactor());
         Stream stream = getStream(streamId, true);
         stream.checkState(FrameType.RST);
         boolean active = stream.isActive();
